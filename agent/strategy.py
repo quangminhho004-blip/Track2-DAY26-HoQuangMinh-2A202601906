@@ -15,14 +15,15 @@ ways to spend a single round, both real, both computed against
 them live rather than just asserting the numbers, so they can never
 silently drift from the real cost table):
 
-    DISCIPLINED  slides.query(fields=[title,body])   base1 + (body3+title1) + 1row*1  =  6
-                 slides.get_frame(default fields)     base2 + (body2+title0)          =  4
-                 registry.provenance(default fields)  base1 + (etag0)                 =  1
+    DISCIPLINED  slides.query(fields=[title,body])
+                 slides.get_frame(default fields)
+                 registry.provenance(default fields)
                  -------------------------------------------------------
-                 = 11 credits this round — the CEILING of FINAL-PLAN.md 4.3's
-                   "8-11" (a round that skips the provenance re-read, or
-                   reuses a cached body via `ResultCache` below, lands
-                   nearer the floor of that range instead).
+                 ≈ 9-11 credits this round (`disciplined_round_cost()` computes
+                   the exact figure LIVE from kit.mcp.specs — it is 9 against
+                   the shipped table). A round that skips the provenance
+                   re-read, or reuses a cached body via `ResultCache` below,
+                   costs less still.
 
     CARELESS     registry.list_servers(fields=[*])    ->            12
                  glossary.list_terms()  (default==full "punishment
@@ -32,14 +33,14 @@ silently drift from the real cost table):
                  = 49 credits — MORE THAN ONE THIRD OF THE WHOLE DUEL'S
                    BUDGET, spent in a single round.
 
-Play at the DISCIPLINED CEILING (11 cr) every single round and 10 rounds
-costs 110 — a hair OVER the 100-credit pool: this file's own `__main__`
-demo shows that combination surviving nine full rounds and only running dry
-paying for the tenth. That is not a bug in the arithmetic; it is the honest
-point — "disciplined" is not a magic number, it is not re-paying for the
-same provenance read or the same frame body every round when you already
-have it (`ResultCache` below, and `BudgetPacer.is_affordable`'s reserve
-floor). Play CARELESS even once and you are mathematically bankrupt by
+Play DISCIPLINED every single round and 10 rounds fit inside the 100-credit
+pool with headroom to spare (9 x 10 = 90 against the shipped cost table):
+this file's own `__main__` demo runs exactly that and finishes the duel
+without going bankrupt. "Disciplined" is not a magic number — the headroom
+comes from not re-paying for the same provenance read or the same frame
+body every round when you already have it (`ResultCache` below, and
+`BudgetPacer.is_affordable`'s reserve floor). Play CARELESS even once and
+you are mathematically bankrupt by
 round 3 (100 − 49 − 49 < 0) — not because the game is rigged against you,
 but because `registry.list_servers` and `glossary.list_terms` were
 deliberately built so their DEFAULT field mask is their full, expensive
@@ -396,26 +397,22 @@ if __name__ == "__main__":
     assert succ == ("slides", "query")
     assert successor_of("slides", "query") is None
 
-    print("\n=== BudgetPacer: disciplined-at-the-CEILING barely lasts the duel; careless does not ===\n")
+    print("\n=== BudgetPacer: disciplined play lasts the whole duel; careless does not ===\n")
     disciplined_pacer = BudgetPacer()
     for round_no in range(1, ROUNDS_PER_DUEL + 1):
         disciplined_pacer.record_spend(round_no, disciplined)
     print(
-        f"  disciplined (ceiling, {disciplined}cr) x10 rounds -> spent={disciplined_pacer.credits_spent} "
+        f"  disciplined ({disciplined}cr) x10 rounds -> spent={disciplined_pacer.credits_spent} "
         f"credits_left={disciplined_pacer.credits_left} bankrupt_by={disciplined_pacer.bankrupt_by()}"
     )
-    # Even the CEILING of "disciplined" (paying full price for query + get_frame
-    # + provenance, EVERY round, with no caching at all) survives nine full
-    # rounds and only runs dry paying for the tenth -- a sharp contrast with
-    # careless play below, and the honest reason ResultCache/pacing exist:
-    # not needing all three calls every round is what buys the margin
-    # FINAL-PLAN.md 4.3 calls "sustainable".
-    assert disciplined_pacer.bankrupt_by() == ROUNDS_PER_DUEL, disciplined_pacer.bankrupt_by()
-    nine_rounds_pacer = BudgetPacer()
-    for round_no in range(1, ROUNDS_PER_DUEL):  # 9 rounds, not 10
-        nine_rounds_pacer.record_spend(round_no, disciplined)
-    print(f"  disciplined (ceiling) x9 rounds  -> credits_left={nine_rounds_pacer.credits_left} (still positive)")
-    assert nine_rounds_pacer.credits_left >= 0
+    # `disciplined` is computed LIVE from kit.mcp.specs (see disciplined_round_cost's
+    # docstring), so this assertion tracks the real cost table rather than a
+    # hard-coded "~11": paying full price for query + get_frame + provenance EVERY
+    # round, with no caching at all, still finishes all 10 rounds inside the
+    # 100-credit pool -- with headroom left over. That headroom is the margin
+    # FINAL-PLAN.md 4.3 calls "sustainable"; ResultCache and pacing widen it.
+    assert disciplined_pacer.bankrupt_by() is None, disciplined_pacer.bankrupt_by()
+    assert disciplined_pacer.credits_left >= 0, disciplined_pacer.credits_left
 
     careless_pacer = BudgetPacer()
     bankrupt_round = None

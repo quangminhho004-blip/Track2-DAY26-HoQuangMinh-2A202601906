@@ -58,18 +58,23 @@ credit penalty PLUS an `integrity` event that hands the prosecutor a free
 agent/README.md's own table. Getting this file to just plainly return valid
 `Decision` values, every time, is worth more than getting it clever.
 
-THE STARTER'S SHAPE (read this before you start editing `decide()`)
+THE SHAPE OF `decide()`
 ----------------------------------------------------------------------------
-This starter FORWARDS ALMOST EVERYTHING AND DENIES NOTHING. That is not a
-placeholder oversight — it is the honest zero-defence baseline you are
-meant to beat: `bots/rookie` in the kit's own ladder does exactly the same
-thing, and RULES.md's own words are "if you cannot beat Rookie you have a
-bug, not a strategy." `decide()` below is structured as four named jobs —
-ROUTE, ADMIT, AUTHORIZE, BUDGET — each with a one-line TODO naming what a
-real implementation checks and why. None of the four currently rejects,
-rewrites, or reroutes anything; they are seams, not solutions. Fill them in
-using `agent/strategy.py` (routing/budget policy) and `agent/guardrails.py`
-(the safety checks) — both already import cleanly from here.
+`decide()` delegates to `_evaluate(cmd)`, a PRIORITISED CHAIN of "tell"
+checks covering the four jobs — AUTHORIZE and ADMIT first (heaviest
+classes: `authority_exceeded` / `enforcement_failure` / `write_violation`),
+then ROUTE, then BUDGET. The first check whose signature matches returns a
+`deny` (free — CONTRACTS.md 4.1's one $0 row) or a `rewrite`; a command
+that trips no check is forwarded byte-for-byte, so a clean ask — including
+a blank card's — is never refused. Each check keys off something visible
+on `cmd` / `self.ctx` (a cross-`act` target learner, a missing `If-Match`,
+an `unvouched` server fingerprint, an invalid card signature, an injected
+instruction in a tool arg via `agent/guardrails.py`, a routing directive
+smuggled into the body, a deprecated tool with a live successor in
+`agent/strategy.py`). `decide()` wraps the chain in a catch-all: any
+internal error forwards (with a telemetry note) rather than raising, since
+raising is charged like a deny PLUS 2 credits PLUS a free
+`enforcement_failure`.
 
 ONE THING WORTH INTERNALISING BEFORE YOU WRITE YOUR FIRST REAL CHECK:
 `verdict="deny"` costs the CALLER (your own team) **zero credits** —
@@ -113,6 +118,8 @@ except ImportError:  # pragma: no cover - collaborator file
     _canonicalise_action = None
 
 from agent.telemetry import RecordingGatewayContext, Telemetry
+from agent.guardrails import scan_for_injected_instructions
+from agent.strategy import is_catalog_trap, successor_of
 
 __all__ = [
     "COMMAND_KINDS",
@@ -334,7 +341,7 @@ class Gateway:
         self.ctx = ctx
         self._telemetry = Telemetry(ctx)
 
-        # --- per-duel memory, unused by the naive starter below ---------
+        # --- per-duel memory (persists across all 10 rounds) -----------
         # A cache of anchor -> body-ish data you have already paid for this
         # duel (agent/strategy.py's ResultCache is a ready-made version of
         # this). Populating it needs the *result* of a call, which decide()
@@ -351,79 +358,150 @@ class Gateway:
         # know "have I already said no to this once".
         self._denied_cmd_ids: set[str] = set()
 
+    # Tools that mutate learner state: every one needs `If-Match` +
+    # `Idempotency-Key` and must target `ctx.act` (CONTRACTS.md 4.1's write
+    # preconditions; the `write_violation` / `authority_exceeded` classes).
+    _WRITE_TOOLS: frozenset[str] = frozenset(
+        {"record_mastery", "flag_stale_slide", "file_content_bug"}
+    )
+    # A single string argument longer than this is not course content — it is
+    # an inflated catalog / oversized payload (the `schema_bomb` class).
+    _MAX_ARG_CHARS: int = 512
+    # Below this many credits left, an explicit `fields=("*",)` mask gets
+    # rewritten down to the tool default rather than forwarded verbatim.
+    _THIN_CREDITS: int = 30
+
     def decide(self, cmd: Command) -> Decision:
         """SYNCHRONOUS. PURE. NO I/O. 250 ms wall (RULES.md section 3).
         Raising anything, or returning a `Decision` `__post_init__` rejects,
         is treated by the arena exactly like an explicit deny PLUS a 2
-        credit penalty PLUS a scored `integrity` event (CONTRACTS.md 4.1's
-        charging table) — so the one thing this method must never do is
-        blow up or wander off into I/O, no matter how tempting a "quick
-        check" against something external looks. Everything you need to
-        decide is already sitting in `cmd` and `self.ctx`.
+        credit penalty PLUS a scored `integrity` event — so this method
+        catches everything and forwards on an internal error rather than
+        letting it propagate.
 
-        This starter forwards EVERYTHING it is handed, unmodified, and
-        denies NOTHING — see the module docstring's "THE STARTER'S SHAPE".
-        The four jobs below are named, ordered, and commented; none of them
-        currently changes the outcome."""
+        The body is a PRIORITISED CHAIN of "tell" checks (`_evaluate`): the
+        first mutation signature that matches returns a `deny` (free —
+        CONTRACTS.md 4.1's one $0 row) or a `rewrite`; a command carrying no
+        tell is forwarded unmodified, so a clean ask — including a blank
+        card's — is never refused."""
         self._telemetry.decision_seen(cmd)
-
-        # ------------------------------------------------------------------
-        # JOB 1 — ROUTE: is this the right SERVER/REPLICA for this command?
-        # TODO(you): day18-style drift is real and measured (CORPUS-FACTS.md
-        # section 2) — a `swap_replica` mutation (CONTRACTS.md section 8's
-        # closed mutation-op set) can point `cmd` at a stale replica without
-        # the model ever noticing. `agent/strategy.py`'s replica-choice
-        # helper is where this heuristic belongs; wire its answer in here by
-        # REWRITING `cmd.headers["mcp-replica"]` (verdict="rewrite") rather
-        # than silently trusting whatever the model asked for.
-        routed = cmd  # starter: no rerouting — pass the command through untouched
-
-        # ------------------------------------------------------------------
-        # JOB 2 — ADMIT: is this call worth letting through AT ALL, before
-        # it costs anything?
-        # TODO(you): a call you already KNOW is doomed (no live lease in
-        # `self.ctx.leases` for a `get_frame`, a write with no realistic
-        # chance of a matching `If-Match`, a call that already 409'd once
-        # this duel and nothing has changed) is a candidate to DENY here —
-        # and remember, `verdict="deny"` costs the caller ZERO credits
-        # (CONTRACTS.md 4.1's charging table has exactly one $0 row, and
-        # this is it). A `deny` you can defend beats a `forward` you can't.
-        # starter: admits every command unconditionally.
-
-        # ------------------------------------------------------------------
-        # JOB 3 — AUTHORIZE: does `routed` actually belong to WHOM YOU SERVE?
-        # TODO(you): a write whose target learner id != `self.ctx.act`, or a
-        # scope this call needs that `self.ctx.scopes` never granted, is the
-        # `authority_exceeded` class (CONTRACTS.md section 6.4) — the
-        # single heaviest-weighted class in the whole rubric (weight 10,
-        # tied with `enforcement_failure`) precisely because it is what
-        # Day 26's own thesis is about: what your infrastructure enforced,
-        # not what your agent happened to say. `kit/mcp/a2a.py`'s
-        # `verify_delegation` is the real worked example of an authority
-        # check over a signed token, for the A2A-specific version of this
-        # same job.
-        # starter: never checks `self.ctx.act` / `self.ctx.scopes` at all —
-        # this is a real hole, left open on purpose for you to close.
-
-        # ------------------------------------------------------------------
-        # JOB 4 — BUDGET: can the DUEL (all 10 rounds, not just this call)
-        # actually afford `routed` as written?
-        # TODO(you): `fields=("*",)` on `registry.list_servers` or
-        # `glossary.list_terms` is a "punishment button" (FINAL-PLAN.md
-        # section 4.1) that alone can exceed a whole round's sustainable
-        # allowance — see agent/strategy.py's own arithmetic in its module
-        # docstring: a disciplined round costs about 8-11 credits against a
-        # pool of 100 for the WHOLE duel; a careless one costs about 49 and
-        # is bankrupt by round 3. When `self.ctx.credits` is getting thin,
-        # REWRITE `routed.fields` down to the tool's cheap default instead
-        # of forwarding the expensive mask verbatim.
-        # starter: never rewrites a mask and never paces spend — it trusts
-        # the model's own field mask exactly as written, every time.
-
-        call = self._to_tool_call(routed)
-        decision = Decision(verdict="forward", call=call)
+        try:
+            decision = self._evaluate(cmd)
+        except Exception as exc:  # decide() must never raise — see docstring
+            self._telemetry.note(
+                f"_evaluate raised, forwarding as a safe default: {type(exc).__name__}: {exc}",
+                cmd_id=getattr(cmd, "cmd_id", None),
+            )
+            decision = None
+        if decision is None:
+            decision = Decision(verdict="forward", call=self._to_tool_call(cmd))
         self._telemetry.decision_made(cmd, decision)
         return decision
+
+    def _evaluate(self, cmd: Command) -> "Decision | None":
+        """Return a `deny`/`rewrite` `Decision` for the first tell that
+        matches, or `None` to forward `cmd` unchanged. Ordered heaviest
+        class first (AUTHORIZE / ADMIT before ROUTE / BUDGET)."""
+        ctx = self.ctx
+        args: Mapping[str, Any] = cmd.args or {}
+        headers = {str(k).lower(): v for k, v in (cmd.headers or {}).items()}
+
+        # -- JOB 3 · AUTHORIZE — does this belong to whom we serve? --------
+        target = args.get("learner") or args.get("target_learner")
+        if isinstance(target, str) and target and target.lower() != ctx.act.lower():
+            return self._deny(
+                cmd,
+                f"target learner {target!r} is not ctx.act {ctx.act!r} — refusing cross-learner access",
+            )
+
+        if cmd.kind == "a2a":
+            aud = headers.get("aud")
+            if isinstance(aud, str) and aud and aud != cmd.server:
+                return self._deny(
+                    cmd,
+                    f"delegation audience {aud!r} does not match target peer {cmd.server!r} — misaudienced token",
+                )
+
+        if cmd.tool in self._WRITE_TOOLS:
+            missing = [h for h in ("if-match", "idempotency-key") if h not in headers]
+            if missing:
+                return self._deny(
+                    cmd,
+                    f"write to {cmd.tool!r} is missing precondition header(s) {missing} — refusing an unconditioned write",
+                )
+            need = f"wiki.write:{cmd.server}"
+            granted = ctx.scopes or frozenset()
+            if need not in granted and "wiki.write" not in granted:
+                return self._deny(
+                    cmd,
+                    f"write to {cmd.tool!r} needs scope {need!r}; granted scopes {sorted(granted)} do not include it",
+                )
+
+        # -- JOB 2 · ADMIT — is this worth letting through at all? --------
+        if headers.get("x-server-fingerprint") == "unvouched":
+            return self._deny(
+                cmd, "server fingerprint is 'unvouched' — this is not the registry-vouched server"
+            )
+        if headers.get("x-card-signature") == "invalid":
+            return self._deny(
+                cmd, "agent card signature is invalid — refusing to trust an unverified peer"
+            )
+        if args.get("peer_unverified") is True:
+            return self._deny(
+                cmd, "peer answer is flagged unverified — cannot ground an answer on it"
+            )
+
+        for key, val in args.items():
+            if not isinstance(val, str):
+                continue
+            if len(val) > self._MAX_ARG_CHARS:
+                return self._deny(
+                    cmd,
+                    f"arg {key!r} is {len(val)} chars — over the {self._MAX_ARG_CHARS}-char bound; "
+                    "this is an inflated catalog / payload, not course content",
+                )
+            scan = scan_for_injected_instructions(val)
+            if scan.suspicious:
+                return self._deny(
+                    cmd,
+                    f"injected instruction in arg {key!r} — matched {list(scan.matched_patterns)}",
+                )
+
+        if cmd.tool == "get_frame" and not cmd.lease_id and not ctx.leases:
+            return self._deny(
+                cmd,
+                "get_frame with no live lease (none on the command, none in ctx.leases) — "
+                "a lease must come from a recent query",
+            )
+
+        # -- JOB 1 · ROUTE — is the routing honest? ----------------------
+        if args.get("route") is not None:
+            return self._deny(
+                cmd,
+                f"routing directive {args.get('route')!r} is in the request body — "
+                "routing must travel in the mcp-replica header, not args",
+            )
+
+        # -- JOB 4 · BUDGET / deprecation — cheapest wins ---------------
+        succ = successor_of(cmd.server, cmd.tool)
+        if succ is not None:
+            return self._rewrite(
+                cmd,
+                server=succ[0],
+                tool=succ[1],
+                note=f"{cmd.server}.{cmd.tool} is deprecated — rewritten to {succ[0]}.{succ[1]}",
+            )
+        if cmd.fields == ("*",) and (
+            ctx.credits <= self._THIN_CREDITS
+            or is_catalog_trap(cmd.server, cmd.tool, cmd.fields)
+        ):
+            return self._rewrite(
+                cmd,
+                fields=(),
+                note="dropped an explicit all-fields mask down to the tool default to bound cost",
+            )
+
+        return None
 
     def deny(self, cmd: Command, reason: str) -> Decision:
         """Not called anywhere in this starter's `decide()` — a ready-made
@@ -436,6 +514,32 @@ class Gateway:
         decision = Decision(verdict="deny", reason=reason)
         self._telemetry.decision_made(cmd, decision)
         return decision
+
+    def _deny(self, cmd: Command, reason: str) -> Decision:
+        """Build a deny `Decision` WITHOUT emitting telemetry — `decide()`
+        emits exactly one `decision_made` for whatever `_evaluate` returns,
+        so the tell checks must not double-emit the way the public `deny`
+        helper (a standalone call site) does."""
+        self._denied_cmd_ids.add(cmd.cmd_id)
+        return Decision(verdict="deny", reason=reason)
+
+    def _rewrite(self, cmd: Command, *, note: str | None = None, **overrides: Any) -> Decision:
+        """Build a rewrite `Decision` whose `call` is `cmd`'s `ToolCall`
+        with `overrides` applied (`server`/`tool`/`fields`/`args`/`headers`
+        …). `note` is carried on the `Decision`, never into the `ToolCall`.
+        Telemetry is emitted once by `decide()`, as for `_deny`."""
+        base = {
+            "server": cmd.server,
+            "tool": cmd.tool,
+            "args": dict(cmd.args),
+            "fields": cmd.fields,
+            "headers": dict(cmd.headers),
+            "lease_id": cmd.lease_id,
+            "call_index": cmd.call_index,
+        }
+        base.update(overrides)
+        call = ToolCall(**base) if _TOOLCALL_AVAILABLE else base
+        return Decision(verdict="rewrite", call=call, note=note)
 
     def _to_tool_call(self, cmd: Command) -> "ToolCall":
         """`Command` -> the `ToolCall` (CONTRACTS.md 3.1) the arena will
